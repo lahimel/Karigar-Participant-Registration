@@ -235,6 +235,20 @@ input.input-invalid{border-color:var(--rust);background:var(--rust-bg);}
 }
 #dupWarnings.show{display:block;}
 #dupWarnings ul{margin:6px 0 0;padding-left:18px;}
+#gapWarnings{
+  margin-top:12px;
+  font-size:13px;
+  color:var(--brass-dark);
+  background:#F1EBDD;
+  border:1px solid var(--brass);
+  border-radius:3px;
+  padding:10px 14px;
+  display:none;
+}
+#gapWarnings.show{display:block;}
+#gapWarnings.ok{color:var(--teal);background:#EAF2EF;border-color:var(--teal);}
+#gapWarnings ul{margin:6px 0 0;padding-left:18px;}
+#gapWarnings button{margin-top:8px;font-size:12.5px;padding:6px 12px;}
 .totals{
   display:flex;
   gap:28px;
@@ -416,6 +430,7 @@ table.ledger td.rm button:hover{color:var(--rust);background:transparent;}
       <button type="button" id="addRowBtn">+ Add row</button>
       <button type="button" id="clearGridBtn">Clear grid</button>
       <button type="button" id="checkDupBtn">Check duplicates</button>
+      <button type="button" id="checkGapBtn">Check gaps</button>
       <button type="button" id="exportCsvBtn">Export Excel template</button>
       <span class="hint" id="rowCountHint">0 rows</span>
     </div>
@@ -444,6 +459,7 @@ table.ledger td.rm button:hover{color:var(--rust);background:transparent;}
     </div>
     <div id="gridErrors"></div>
     <div id="dupWarnings"></div>
+    <div id="gapWarnings" role="status"></div>
   </section>
 
   <section class="card" data-num="4">
@@ -675,6 +691,7 @@ const els = {
   clearGridBtn: document.getElementById('clearGridBtn'),
   checkDupBtn: document.getElementById('checkDupBtn'),
   dupWarnings: document.getElementById('dupWarnings'),
+  gapWarnings: document.getElementById('gapWarnings'),
   exportCsvBtn: document.getElementById('exportCsvBtn'),
   rowCountHint: document.getElementById('rowCountHint'),
   gridErrors: document.getElementById('gridErrors'),
@@ -923,6 +940,7 @@ function clearGrid(){
   els.studentBody.innerHTML='';
   addRow();
   els.numStudents.value = 1;
+  hideGapWarnings();
   els.dupWarnings.classList.remove('show');
   els.dupWarnings.innerHTML = '';
 }
@@ -979,6 +997,7 @@ function clearFormFields(){
   els.batchNumberErr.classList.remove('show');
   els.batchNumber.classList.remove('input-invalid');
   els.numStudents.value = '';
+  hideGapWarnings();
   els.studentBody.innerHTML = '';
   addRow();
   els.gridErrors.classList.remove('show');
@@ -1099,8 +1118,8 @@ els.studentBody.addEventListener('paste', (e)=>{
   }
 });
 
-els.studentBody.addEventListener('input', ()=>{ validateGrid(); computeTotals(); });
-els.studentBody.addEventListener('change', ()=>{ validateGrid(); computeTotals(); });
+els.studentBody.addEventListener('input', ()=>{ validateGrid(); computeTotals(); refreshGapWarningsIfShown(); });
+els.studentBody.addEventListener('change', ()=>{ validateGrid(); computeTotals(); refreshGapWarningsIfShown(); });
 
 // With a mobile number: first 3 letters + last 5 digits (unchanged).
 // Without one: first 3 letters + batch + running number, e.g. RAH-B23-04.
@@ -1127,6 +1146,12 @@ function readGridRows(){
   });
 }
 
+// Siblings can share a parent's mobile number, so a repeated number alone is
+// fine. Only the SAME first name + last name + number counts as a double entry.
+function personKey(d){
+  return [d.first_name, d.last_name, d.mobile_number].map(s=>(s||'').trim().toLowerCase()).join('|');
+}
+
 function isRowBlank(d){
   return !d.first_name && !d.last_name && !d.mobile_number && !d.email_id;
 }
@@ -1134,11 +1159,11 @@ function isRowBlank(d){
 function validateGrid(){
   const rows = readGridRows();
   const errors = [];
-  const mobileCounts = {};
+  const personCounts = {};
   let serialIdx = 0;
   rows.forEach(r=>{
-    const m = r.data.mobile_number;
-    if(MOBILE_RE.test(m||'')) mobileCounts[m] = (mobileCounts[m]||0)+1;
+    const d = r.data;
+    if(MOBILE_RE.test(d.mobile_number||'')){ const k = personKey(d); personCounts[k] = (personCounts[k]||0)+1; }
   });
   rows.forEach((r,i)=>{
     const d = r.data;
@@ -1162,7 +1187,7 @@ function validateGrid(){
       rowErrs.push('mobile (10 digits, starting 6-9; if the school did not share numbers, tick the box above the grid)');
     }
     if(d.email_id && !EMAIL_RE.test(d.email_id)) rowErrs.push('email format looks wrong');
-    if(mobileCounts[d.mobile_number] > 1) rowErrs.push('mobile repeated within this batch (possible paste mistake)');
+    if(MOBILE_RE.test(d.mobile_number||'') && personCounts[personKey(d)] > 1) rowErrs.push('same name and mobile as another row (possible double entry)');
     if(rowErrs.length){
       r.tr.classList.add('invalid');
       errors.push(`Row ${i+1}: ${rowErrs.join(', ')}`);
@@ -1268,6 +1293,84 @@ els.exportCsvBtn.addEventListener('click', async ()=>{
   }
 });
 
+// ---- Gap check: empty rows between students, half-filled rows that would be
+// skipped, and a Number of Students that does not match the filled rows ----
+function rowHasAnyData(d){
+  return GRID_COLS.some(c=>!!d[c.key]);
+}
+function findGridGaps(){
+  const rows = readGridRows();
+  const filled = [], empty = [], skipped = [];
+  rows.forEach((r, i)=>{
+    if(!isRowBlank(r.data)) filled.push(i + 1);          // will be saved
+    else if(rowHasAnyData(r.data)) skipped.push(i + 1);  // has details, but no name/mobile/email: would be dropped
+    else empty.push(i + 1);                              // nothing in it at all
+  });
+  const lastFilled = filled.length ? filled[filled.length - 1] : 0;
+  const declared = parseInt(els.numStudents.value) || 0;
+  return {
+    filled, skipped,
+    gaps: empty.filter(n=>n < lastFilled),      // empty rows between students
+    trailing: empty.filter(n=>n > lastFilled),  // empty rows after the last student
+    declared,
+    mismatch: declared !== filled.length
+  };
+}
+function gapRowsText(a){
+  const shown = a.slice(0, 12).join(', ') + (a.length > 12 ? ` \u2026 (+${a.length - 12} more)` : '');
+  return (a.length === 1 ? 'Row ' : 'Rows ') + shown;
+}
+function gapList(g){
+  const one = n=>n === 1;
+  const items = [];
+  if(g.skipped.length) items.push(`<strong>${gapRowsText(g.skipped)}</strong> ${one(g.skipped.length) ? 'has' : 'have'} some details but no name, mobile or email, so ${one(g.skipped.length) ? 'it' : 'they'} would be skipped. Add a name or clear the row.`);
+  if(g.gaps.length) items.push(`<strong>${gapRowsText(g.gaps)}</strong> ${one(g.gaps.length) ? 'is' : 'are'} empty, with students after ${one(g.gaps.length) ? 'it' : 'them'}.`);
+  if(g.trailing.length) items.push(`<strong>${gapRowsText(g.trailing)}</strong> ${one(g.trailing.length) ? 'is' : 'are'} empty at the end of the list.`);
+  if(g.mismatch) items.push(`Number of Students says <strong>${g.declared}</strong>, but <strong>${g.filled.length}</strong> row${one(g.filled.length) ? ' is' : 's are'} filled.`);
+  return items;
+}
+function hideGapWarnings(){
+  els.gapWarnings.classList.remove('show', 'ok');
+  els.gapWarnings.innerHTML = '';
+}
+function renderGapWarnings(g, announceOk){
+  const items = gapList(g);
+  const box = els.gapWarnings;
+  box.classList.remove('ok');
+  if(!items.length){
+    if(announceOk){
+      box.textContent = `No gaps: ${g.filled.length} student row${g.filled.length === 1 ? '' : 's'} filled, no empty rows in between, and the count matches.`;
+      box.classList.add('show', 'ok');
+    } else {
+      hideGapWarnings();
+    }
+    return items;
+  }
+  box.innerHTML = `<strong>Gaps found:</strong><ul>${items.map(t=>`<li>${t}</li>`).join('')}</ul>` +
+    ((g.gaps.length || g.trailing.length) ? '<button type="button" id="gapFixBtn">Remove empty rows</button>' : '');
+  box.classList.add('show');
+  return items;
+}
+function refreshGapWarningsIfShown(){
+  if(els.gapWarnings.classList.contains('show')) renderGapWarnings(findGridGaps(), false);
+}
+function removeEmptyRows(){
+  [...els.studentBody.children].forEach(tr=>{
+    const d = {};
+    GRID_COLS.forEach((col, i)=>{ d[col.key] = getCellValue(tr.children[i + 1], col); });
+    if(!rowHasAnyData(d)) els.studentBody.removeChild(tr);
+  });
+  if(!els.studentBody.children.length) addRow();
+  renumberRows();
+  els.numStudents.value = els.studentBody.children.length;
+  validateGrid();
+  computeTotals();
+  scheduleDraftSave();
+  renderGapWarnings(findGridGaps(), true);
+}
+document.getElementById('checkGapBtn').addEventListener('click', ()=>renderGapWarnings(findGridGaps(), true));
+els.gapWarnings.addEventListener('click', e=>{ if(e.target.id === 'gapFixBtn') removeEmptyRows(); });
+
 // ---- Duplicate check against everything already saved on the server ----
 async function checkDuplicates(){
   [...els.studentBody.children].forEach(tr=>tr.classList.remove('duplicate'));
@@ -1344,6 +1447,8 @@ async function submitBatch(){
 
   const rows = readGridRows().map(r=>r.data).filter(d=>!isRowBlank(d));
   if(rows.length===0) problems.push('at least one student row');
+  const gapInfo = findGridGaps();
+  if(gapInfo.skipped.length) problems.push(gapRowsText(gapInfo.skipped).toLowerCase() + ' with details but no name, mobile or email (would be skipped)');
   if(gridErrors.length) problems.push(`${gridErrors.length} student row(s) with errors (see red rows above)`);
   const contactName = noMobileOn() ? els_schoolContactName().value.trim() : '';
   const contactNumber = noMobileOn() ? els_schoolContactNumber().value.trim() : '';
@@ -1360,6 +1465,16 @@ async function submitBatch(){
     els.statusMsg.textContent = 'Fix before submitting: ' + problems.join('; ');
     els.statusMsg.style.color = 'var(--rust)';
     return;
+  }
+
+  if(gapInfo.gaps.length || gapInfo.trailing.length || gapInfo.mismatch){
+    renderGapWarnings(gapInfo, false);
+    const lines = gapList(gapInfo).map(t=>'\u2022 ' + t.replace(/<[^>]+>/g, '')).join('\n');
+    if(!(await askConfirm(`Gaps found in the student list:\n\n${lines}\n\nRegister the ${rows.length} filled student${rows.length === 1 ? '' : 's'} anyway?`, 'Register anyway', 'Go back'))){
+      els.statusMsg.style.color = 'var(--brass-dark)';
+      els.statusMsg.textContent = 'Not saved yet: check the gaps listed under the student grid, then press Register batch again.';
+      return;
+    }
   }
 
   const anyBlankMobile = rows.some(d=>!d.mobile_number);
@@ -1881,8 +1996,7 @@ function impValidate(v, counts, existingSet){
   if(v.mobile_number){
     if(!MOBILE_RE.test(v.mobile_number)) e.mobile_number = 'Needs 10 digits starting with 6 to 9' + (noMobileOn() ? ' (or leave blank)' : '');
     else if(isPlaceholderMobile(v.mobile_number)) e.mobile_number = 'Looks like a placeholder number. Leave it blank if the school did not share numbers.';
-    else if(existingSet.has(v.mobile_number)) e.mobile_number = 'This number is already in the grid above';
-    else if(counts[v.mobile_number] > 1) e.mobile_number = 'This number appears more than once in this batch';
+    else if(counts[personKey(v)] > 1) e.mobile_number = 'Same name and number appears more than once (possible double entry)';
   } else if(!noMobileOn()){
     e.mobile_number = 'Mobile is required. If the school did not share numbers, tick the box above the grid.';
   }
@@ -2077,9 +2191,11 @@ function impMode(){
   const r = document.querySelector('input[name="impMode"]:checked');
   return r ? r.value : 'add';
 }
+// Keys (name + number) of the rows already in the grid, used to spot a student
+// who is being added a second time. A shared number alone is not a duplicate.
 function impExistingMobiles(){
   if(impMode() !== 'add') return [];
-  return readGridRows().map(r=>r.data).filter(d=>!isRowBlank(d)).map(d=>d.mobile_number).filter(m=>MOBILE_RE.test(m || ''));
+  return readGridRows().map(r=>r.data).filter(d=>!isRowBlank(d) && MOBILE_RE.test(d.mobile_number || '')).map(personKey);
 }
 function impRefreshFlags(){
   const tbody = impEls.preview.querySelector('tbody');
@@ -2088,7 +2204,7 @@ function impRefreshFlags(){
   const existingSet = new Set(existing);
   const counts = {};
   existing.forEach(m=>{ counts[m] = (counts[m] || 0) + 1; });
-  imp.records.forEach(r=>{ const m = r.v.mobile_number; if(MOBILE_RE.test(m || '')) counts[m] = (counts[m] || 0) + 1; });
+  imp.records.forEach(r=>{ if(MOBILE_RE.test(r.v.mobile_number || '')){ const k = personKey(r.v); counts[k] = (counts[k] || 0) + 1; } });
 
   let bad = 0, tidiedCells = 0;
   const badRows = [];
