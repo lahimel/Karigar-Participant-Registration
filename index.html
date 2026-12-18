@@ -340,6 +340,23 @@ table.ledger td.rm button:hover{color:var(--rust);background:transparent;}
 #askModal{z-index:60;align-items:center;}
 #askModal .modal-box{max-width:460px;}
 #askMsg{white-space:pre-line;margin:0;font-size:14.5px;line-height:1.5;}
+/* ---- Fix a saved batch ---- */
+#fixOpenBtn{font-size:13px;padding:8px 14px;}
+.fix-msg{font-size:13px;font-family:"IBM Plex Mono",monospace;min-height:18px;margin:0 0 10px;}
+.fix-msg.bad{color:var(--rust);}
+.fix-msg.ok{color:var(--teal);}
+.fix-batch{border:1px solid var(--line);border-radius:3px;margin:0 0 16px;}
+.fix-batch-head{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:baseline;padding:10px 14px;background:#FAFAF6;border-bottom:1px solid var(--line);font-size:13px;}
+.fix-batch-head b{font-family:"Space Grotesk",sans-serif;font-size:15px;}
+.fix-batch-head .num{font-family:"IBM Plex Mono",monospace;color:var(--ink-soft);}
+.fix-scroll{overflow-x:auto;}
+.fix-scroll table.ledger{min-width:1350px;}
+.fix-scroll table.ledger td{padding:7px 9px;vertical-align:middle;}
+.fix-scroll table.ledger td.act{white-space:nowrap;}
+.fix-scroll table.ledger td.act button{font-size:12px;padding:5px 10px;margin-right:4px;}
+.fix-scroll table.ledger td.act button.danger{border-color:var(--rust);color:var(--rust);}
+.fix-scroll table.ledger tr.editing td{background:#FBF8F0;}
+.fix-scroll table.ledger input,.fix-scroll table.ledger select{font-size:12.5px;padding:5px 6px;width:100%;min-width:70px;}
 .hidden{display:none !important;}
 .conditional{display:none;}
 .conditional.show{display:flex;}
@@ -354,6 +371,7 @@ table.ledger td.rm button:hover{color:var(--rust);background:transparent;}
 <header class="top">
   <div class="wrap">
     <div class="brand">Karigar<small>Batch Registration Ledger</small></div>
+    <button type="button" id="fixOpenBtn">Fix a saved batch</button>
   </div>
 </header>
 
@@ -534,6 +552,33 @@ table.ledger td.rm button:hover{color:var(--rust);background:transparent;}
   </div>
 </div>
 
+<div class="modal-back" id="fixModal" role="dialog" aria-modal="true" aria-labelledby="fixTitle">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3 id="fixTitle">Fix a saved batch</h3>
+      <button type="button" id="fixClose" aria-label="Close">Close</button>
+    </div>
+    <div class="modal-body">
+      <p class="imp-help">Correct a typo in a student's details, or remove a student who was registered by mistake. Every change is recorded in the Edit Log sheet with your name.</p>
+      <div class="field-row">
+        <div class="field narrow">
+          <label for="fixBy">Your name</label>
+          <input type="text" id="fixBy" autocomplete="name">
+        </div>
+        <div class="field narrow">
+          <label for="fixBatch">Batch number</label>
+          <input type="number" id="fixBatch" min="1" step="1">
+        </div>
+        <div class="field" style="justify-content:flex-end;">
+          <button type="button" class="primary" id="fixLoadBtn" style="align-self:flex-start;">Load batch</button>
+        </div>
+      </div>
+      <p id="fixMsg" class="fix-msg"></p>
+      <div id="fixBody"></div>
+    </div>
+  </div>
+</div>
+
 <div class="modal-back" id="impModal" role="dialog" aria-modal="true" aria-labelledby="impTitle">
   <div class="modal-box">
     <div class="modal-head">
@@ -605,7 +650,7 @@ function askConfirm(message, okText, cancelText){
     document.body.classList.add('modal-open');
     function done(v){
       back.classList.remove('open');
-      if(!document.getElementById('impModal').classList.contains('open')) document.body.classList.remove('modal-open');
+      if(!document.querySelector('#impModal.open, #fixModal.open')) document.body.classList.remove('modal-open');
       ok.removeEventListener('click', onOk);
       cancel.removeEventListener('click', onCancel);
       document.removeEventListener('keydown', onKey, true);
@@ -855,7 +900,9 @@ async function checkBatchNumberConflict(){
     scriptSupportsAutoBatch = !!result.supports_auto_batch;
     const cnt = (result.conflict || !batchNumber) ? 0 : (Number(result.existing_students) || 0);
     batchHintInfo = {known: true, suggested: Number(result.next_batch_number) || 0, exists: !!result.exists && !result.conflict, existing: cnt};
-    if(cnt !== batchExistingCount){ batchExistingCount = cnt; }
+    // Student ID preview continues from the highest number the batch has used (falls back to its size).
+    const serialBase = (result.conflict || !batchNumber) ? 0 : (Number(result.next_serial_base) || cnt);
+    if(serialBase !== batchExistingCount){ batchExistingCount = serialBase; }
     validateGrid();
     renderBatchHint();
     if(result.conflict){
@@ -1592,12 +1639,37 @@ async function submitBatch(){
   payload.submission_id = pendingSubmission.id;
 
   try{
-    const resp = await fetchWithTimeout(CONFIG.APPS_SCRIPT_URL, {
-      method: 'POST',
-      headers: {'Content-Type':'text/plain;charset=utf-8'},
-      body: JSON.stringify(payload)
-    }, 60000);
-    const result = await resp.json();
+    let result;
+    for(;;){
+      const resp = await fetchWithTimeout(CONFIG.APPS_SCRIPT_URL, {
+        method: 'POST',
+        headers: {'Content-Type':'text/plain;charset=utf-8'},
+        body: JSON.stringify(payload)
+      }, 60000);
+      result = await resp.json();
+      if(result.status !== 'duplicate') break;
+      // The server found this class list (or some of these students) already saved.
+      const names = (result.names || []).join(', ');
+      const more = result.matched > (result.names || []).length ? ` and ${result.matched - result.names.length} more` : '';
+      const msg = result.kind === 'batch'
+        ? `This looks like a batch that is already registered.\n\n` +
+          `${result.matched} of these ${result.total} students are already saved in ${result.course_label}, Batch ${result.batch_number}` +
+          ` (registered ${result.created_at}, start date ${result.enroll_date}, ${result.batch_students} students).\n\n` +
+          `Saving again would count them twice. Save anyway only if this really is a separate group.`
+        : `${result.matched} of these students are already in ${result.course_label}, Batch ${result.batch_number}:\n\n${names}${more}\n\n` +
+          `Remove them from the grid to add only the new students, or save anyway only if they really are different people.`;
+      if(!(await askConfirm(msg, 'Save anyway', "Don't save"))){
+        els.submitBtn.disabled = false;
+        els.statusMsg.style.color = 'var(--brass-dark)';
+        els.statusMsg.textContent = result.kind === 'batch'
+          ? `Not saved: this list is already registered as Batch ${result.batch_number}. To add late students, enter Batch ${result.batch_number} and only the new names.`
+          : `Not saved: remove the students already in Batch ${result.batch_number}, then press Register batch again.`;
+        return;
+      }
+      payload.allow_duplicate = true;
+      els.statusMsg.style.color = 'var(--ink-soft)';
+      els.statusMsg.textContent = 'Sending…';
+    }
     if(result.status === 'success'){
       const bn = result.batch_number || els.batchNumber.value;
       const label = result.already_saved
@@ -2432,6 +2504,225 @@ impEls.preview.addEventListener('click', e=>{
   impRenderPreview();
 });
 document.querySelectorAll('input[name="impMode"]').forEach(r=>r.addEventListener('change', impRefreshFlags));
+
+// ================= Fix a saved batch (edit or remove a student) =================
+const fixEls = {
+  modal: document.getElementById('fixModal'),
+  open: document.getElementById('fixOpenBtn'),
+  close: document.getElementById('fixClose'),
+  by: document.getElementById('fixBy'),
+  batch: document.getElementById('fixBatch'),
+  load: document.getElementById('fixLoadBtn'),
+  msg: document.getElementById('fixMsg'),
+  body: document.getElementById('fixBody')
+};
+const FIX_NAME_KEY = 'karigar_fix_editor_name';
+const FIX_COLS = [
+  {key:'first_name', label:'First Name'},
+  {key:'middle_name', label:'Middle Name'},
+  {key:'last_name', label:'Last Name'},
+  {key:'age', label:'Age'},
+  {key:'gender', label:'Gender', list:'gender_list'},
+  {key:'current_grade', label:'Status', list:'grade_list'},
+  {key:'student_class', label:'Class', list:'class_list'},
+  {key:'school_name', label:'School Name'},
+  {key:'college_name', label:'College / ITI Name'},
+  {key:'address', label:'Village / City Area'},
+  {key:'mobile_number', label:'Mobile Number'},
+  {key:'email_id', label:'Email ID'}
+];
+let fixBatches = [];
+let fixBusy = false;
+
+function fixEsc(v){
+  return String(v == null ? '' : v).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fixLabel(list, code){
+  const o = (CHOICES[list]||[]).find(x=>String(x.name) === String(code));
+  return o ? o.label : (code || '');
+}
+function fixRupees(n){ n = Number(n||0); return (n < 0 ? '-₹' : '₹') + Math.abs(n).toLocaleString('en-IN'); }
+function fixSay(text, kind){
+  fixEls.msg.textContent = text || '';
+  fixEls.msg.className = 'fix-msg' + (kind ? ' ' + kind : '');
+}
+
+try{ fixEls.by.value = localStorage.getItem(FIX_NAME_KEY) || ''; }catch(e){}
+fixEls.by.addEventListener('change', ()=>{ try{ localStorage.setItem(FIX_NAME_KEY, fixEls.by.value.trim()); }catch(e){} });
+
+fixEls.open.addEventListener('click', ()=>{
+  fixEls.modal.classList.add('open');
+  document.body.classList.add('modal-open');
+  setTimeout(()=> (fixEls.by.value.trim() ? fixEls.batch : fixEls.by).focus(), 20);
+});
+function fixCloseModal(){
+  if(fixBusy) return;
+  fixEls.modal.classList.remove('open');
+  if(!document.querySelector('#impModal.open, #askModal.open')) document.body.classList.remove('modal-open');
+}
+fixEls.close.addEventListener('click', fixCloseModal);
+fixEls.modal.addEventListener('keydown', e=>{
+  if(e.key === 'Escape' && !document.getElementById('askModal').classList.contains('open')) fixCloseModal();
+});
+fixEls.batch.addEventListener('keydown', e=>{ if(e.key === 'Enter') fixLoad(); });
+fixEls.load.addEventListener('click', ()=>fixLoad());
+
+async function fixCall(action, extra){
+  const resp = await fetchWithTimeout(CONFIG.APPS_SCRIPT_URL, {
+    method: 'POST',
+    headers: {'Content-Type':'text/plain;charset=utf-8'},
+    body: JSON.stringify({ token: CONFIG.SECRET_TOKEN, action, ...extra })
+  }, 45000);
+  const result = await resp.json();
+  if(result.status !== 'success'){
+    const m = result.message || 'Unknown error';
+    throw new Error(m === 'Unknown action.' ? 'The Apps Script is out of date. Update and redeploy the latest Code.gs to use this.' : m);
+  }
+  return result;
+}
+
+async function fixLoad(keepMessage){
+  const bn = String(fixEls.batch.value || '').trim();
+  if(!bn){ fixSay('Enter a batch number.', 'bad'); fixEls.batch.focus(); return; }
+  if(!keepMessage) fixSay('Loading…');
+  fixEls.body.innerHTML = '';
+  try{
+    const result = await fixCall('get_batch_for_edit', { batch_number: bn });
+    fixBatches = result.batches || [];
+    if(!fixBatches.length){ fixSay(`No batch with number ${bn} was found.`, 'bad'); return; }
+    if(!keepMessage) fixSay('');
+    fixRender();
+  } catch(err){
+    fixSay((err.name === 'AbortError' ? 'Timed out, check your connection' : err.message), 'bad');
+  }
+}
+
+function fixRender(){
+  fixEls.body.innerHTML = fixBatches.map((b, bi)=>`
+    <div class="fix-batch">
+      <div class="fix-batch-head">
+        <b>${fixEsc(b.course_label)}</b>
+        <span class="num">Batch ${fixEsc(b.batch_number)}</span>
+        <span>${b.num_students} students</span>
+        <span>${fixEsc(b.enroll_date)} to ${fixEsc(b.course_end_date)}</span>
+        <span>Fee ${fixRupees(b.fee_per_head)}/head, total ${fixRupees(b.total_fee)}, paid ${fixRupees(b.fee_paid)}, pending ${fixRupees(b.pending_balance)}</span>
+      </div>
+      ${b.students.length ? `<div class="fix-scroll"><table class="ledger">
+        <thead><tr><th>#</th><th></th>${FIX_COLS.map(c=>`<th>${c.label}</th>`).join('')}<th>Student ID</th></tr></thead>
+        <tbody>${b.students.map((s, si)=>fixRowHtml(bi, si, s, false)).join('')}</tbody>
+      </table></div>` : `<div class="imp-empty">No students saved in this batch.</div>`}
+    </div>`).join('');
+}
+
+function fixRowHtml(bi, si, s, editing){
+  const cells = FIX_COLS.map(c=>{
+    if(!editing) return `<td>${fixEsc(c.list ? fixLabel(c.list, s[c.key]) : s[c.key])}</td>`;
+    if(c.list){
+      const opts = ['<option value="">-</option>'].concat((CHOICES[c.list]||[]).map(o=>
+        `<option value="${fixEsc(o.name)}"${String(o.name) === String(s[c.key]) ? ' selected' : ''}>${fixEsc(o.label)}</option>`));
+      return `<td><select data-k="${c.key}">${opts.join('')}</select></td>`;
+    }
+    return `<td><input type="text" data-k="${c.key}" value="${fixEsc(s[c.key])}"></td>`;
+  }).join('');
+  const act = editing
+    ? `<button type="button" class="primary" data-act="save">Save</button><button type="button" data-act="cancel">Cancel</button>`
+    : `<button type="button" data-act="edit">Edit</button><button type="button" class="danger" data-act="remove">Remove</button>`;
+  return `<tr data-b="${bi}" data-s="${si}"${editing ? ' class="editing"' : ''}><td>${si+1}</td><td class="act">${act}</td>${cells}<td>${fixEsc(s.student_id)}</td></tr>`;
+}
+
+function fixNeedName(){
+  if(fixEls.by.value.trim()) return false;
+  fixSay('Enter your name first, so the change can be recorded.', 'bad');
+  fixEls.by.focus();
+  return true;
+}
+
+function fixCheckEdited(s){
+  const bad = [];
+  if(!s.first_name) bad.push('first name');
+  if(!s.last_name) bad.push('last name');
+  if(s.age && (isNaN(parseInt(s.age)) || parseInt(s.age) < MIN_AGE || parseInt(s.age) > MAX_AGE)) bad.push(`age (${MIN_AGE}-${MAX_AGE})`);
+  const m = s.mobile_number.replace(/\D/g,'');
+  if(m && (!MOBILE_RE.test(m) || isPlaceholderMobile(m))) bad.push('mobile (10 digits starting 6-9, or blank)');
+  if(s.email_id && !EMAIL_RE.test(s.email_id)) bad.push('email');
+  if(s.current_grade === 'school' && !s.school_name) bad.push('school name');
+  if((s.current_grade === 'secondary_iti' || s.current_grade === 'college') && !s.college_name) bad.push('college/ITI name');
+  return bad;
+}
+
+fixEls.body.addEventListener('click', async e=>{
+  const btn = e.target.closest('button[data-act]');
+  if(!btn || fixBusy) return;
+  const tr = btn.closest('tr');
+  const bi = +tr.dataset.b, si = +tr.dataset.s;
+  const batch = fixBatches[bi], s = batch.students[si];
+  const act = btn.dataset.act;
+
+  if(act === 'edit'){
+    if(fixEls.body.querySelector('tr.editing')){ fixSay('Save or cancel the student you are already editing first.', 'bad'); return; }
+    tr.outerHTML = fixRowHtml(bi, si, s, true);
+    fixSay('');
+    return;
+  }
+  if(act === 'cancel'){ tr.outerHTML = fixRowHtml(bi, si, s, false); fixSay(''); return; }
+  if(fixNeedName()) return;
+
+  if(act === 'save'){
+    const edited = {};
+    tr.querySelectorAll('[data-k]').forEach(el=>{ edited[el.dataset.k] = el.value.trim(); });
+    const bad = fixCheckEdited(edited);
+    if(bad.length){ fixSay('Check: ' + bad.join(', '), 'bad'); return; }
+    const changed = FIX_COLS.some(c=>String(edited[c.key]||'') !== String(s[c.key]||''));
+    if(!changed){ tr.outerHTML = fixRowHtml(bi, si, s, false); fixSay('No changes to save.'); return; }
+    await fixRun(btn, 'Saving…', async ()=>{
+      const r = await fixCall('update_student', {
+        registration_id: batch.registration_id, row: s.row, student_id: s.student_id,
+        student: edited, edited_by: fixEls.by.value.trim()
+      });
+      return `Saved changes to ${r.full_name}.`;
+    });
+    return;
+  }
+
+  if(act === 'remove'){
+    const name = s.full_name || [s.first_name, s.last_name].join(' ');
+    const newTotal = Math.max(0, batch.total_fee - batch.fee_per_head);
+    const newPending = newTotal - batch.fee_paid;
+    const ok = await askConfirm(
+      `Remove ${name} from ${batch.course_label}, Batch ${batch.batch_number}?\n\n` +
+      `Students: ${batch.num_students} → ${Math.max(0, batch.num_students - 1)}\n` +
+      `Total fee: ${fixRupees(batch.total_fee)} → ${fixRupees(newTotal)}\n` +
+      `Pending: ${fixRupees(batch.pending_balance)} → ${fixRupees(newPending)}` +
+      (newPending < 0 ? `\n\nThe batch has paid ${fixRupees(-newPending)} more than it now owes, so a refund may be due.` : '') +
+      `\n\nThis cannot be undone from here, but the removed details are kept in the Edit Log sheet.`,
+      'Remove student', 'Keep'
+    );
+    if(!ok) return;
+    await fixRun(btn, 'Removing…', async ()=>{
+      const r = await fixCall('remove_student', {
+        registration_id: batch.registration_id, row: s.row, student_id: s.student_id, edited_by: fixEls.by.value.trim()
+      });
+      return `Removed ${r.full_name}. Batch now has ${r.batch_total_students} students, ${fixRupees(r.batch_pending_balance)} pending.`;
+    });
+  }
+});
+
+// Runs one change, then reloads the batch so row positions and totals are fresh.
+async function fixRun(btn, busyText, work){
+  fixBusy = true;
+  fixEls.body.querySelectorAll('button').forEach(b=>b.disabled = true);
+  fixSay(busyText);
+  try{
+    const done = await work();
+    await fixLoad(true);
+    fixSay(done, 'ok');
+  } catch(err){
+    fixEls.body.querySelectorAll('button').forEach(b=>b.disabled = false);
+    fixSay((err.name === 'AbortError' ? 'Timed out, check your connection. Load the batch again to see whether the change was saved' : err.message), 'bad');
+  } finally {
+    fixBusy = false;
+  }
+}
 
 </script>
 </body>
